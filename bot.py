@@ -2,8 +2,8 @@ import logging
 import os
 import sys
 
-from openai import AsyncOpenAI, OpenAIError
-from openai import APIConnectionError, APITimeoutError, RateLimitError
+from google import genai
+from google.genai import errors, types
 from telegram import Update
 from telegram.constants import ChatAction
 from telegram.ext import (
@@ -26,10 +26,13 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("bot")
 
 # --- Настройки -------------------------------------------------------------
-# Модель и лимиты можно менять без правки кода (необязательные переменные)
-OPENAI_MODEL = os.environ.get("OPENAI_MODEL", "gpt-4o-mini")
-MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "500"))
-MAX_HISTORY = int(os.environ.get("MAX_HISTORY", "10"))  # сообщений в памяти
+# Название модели берётся из переменной GEMINI_MODEL (можно менять в Railway).
+# Значение по умолчанию: модель с бесплатным тарифом по официальной странице цен Google.
+GEMINI_MODEL = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+# В лимит токенов ответа входят и "мысли" модели, поэтому запас побольше
+MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "1024"))
+MAX_HISTORY = max(2, int(os.environ.get("MAX_HISTORY", "10")))  # максимум сообщений в памяти
+MAX_HISTORY = MAX_HISTORY - (MAX_HISTORY % 2)  # храним только целое число пар user/model
 MAX_INPUT_CHARS = 2000
 TELEGRAM_LIMIT = 4096
 
@@ -48,9 +51,23 @@ def require_env(name: str) -> str:
 
 
 TELEGRAM_BOT_TOKEN = require_env("TELEGRAM_BOT_TOKEN")
-OPENAI_API_KEY = require_env("OPENAI_API_KEY")
+GEMINI_API_KEY = require_env("GEMINI_API_KEY")
 
-openai_client = AsyncOpenAI(api_key=OPENAI_API_KEY, timeout=60, max_retries=2)
+# Таймаут задаётся в миллисекундах
+gemini_client = genai.Client(
+    api_key=GEMINI_API_KEY,
+    http_options=types.HttpOptions(timeout=60_000),
+)
+
+MSG_QUOTA = (
+    "Достигнут лимит бесплатного тарифа Gemini (запросов в минуту или в день). "
+    "Подожди немного и попробуй снова. Дневной лимит обновляется в полночь по тихоокеанскому времени."
+)
+MSG_KEY = "Ключ Gemini API недействителен или не имеет доступа. Администратору бота нужно проверить GEMINI_API_KEY."
+MSG_REGION = "Gemini API недоступен из региона, где запущен бот. Администратору нужно сменить регион сервера."
+MSG_MODEL = "Модель Gemini не найдена или недоступна. Администратору нужно проверить переменную GEMINI_MODEL."
+MSG_SERVER = "Сервис Gemini временно перегружен или недоступен. Попробуй через минуту."
+MSG_GENERIC = "Ошибка при обращении к Gemini. Попробуй позже."
 
 
 # --- Вспомогательные функции -----------------------------------------------
@@ -66,13 +83,96 @@ def split_text(text: str, limit: int = TELEGRAM_LIMIT):
         yield text
 
 
-async def ask_openai(history: list) -> str:
-    response = await openai_client.chat.completions.create(
-        model=OPENAI_MODEL,
-        messages=[{"role": "system", "content": SYSTEM_PROMPT}, *history],
-        max_completion_tokens=MAX_OUTPUT_TOKENS,
+def trim_history(history: list) -> None:
+    """Оставляет последние полные пары user/model и возможный новый user в конце.
+
+    Gemini ожидает историю, начинающуюся с user, с чередованием ролей.
+    Пока ответ на последнее сообщение ещё не получен, допускается один
+    незакрытый user в самом конце.
+    """
+    pairs = []
+    pending_user = None
+    index = 0
+
+    while index < len(history):
+        item = history[index]
+        role = item.get("role")
+
+        if role != "user":
+            # Отбрасываем model без предшествующего user.
+            index += 1
+            continue
+
+        if index + 1 < len(history) and history[index + 1].get("role") == "model":
+            pairs.append([item, history[index + 1]])
+            index += 2
+        else:
+            # Незакрытый user допустим только в конце (ожидаем ответ API).
+            if index == len(history) - 1:
+                pending_user = item
+            index += 1
+
+    max_pairs = MAX_HISTORY // 2
+    kept_pairs = pairs[-max_pairs:]
+    history[:] = [message for pair in kept_pairs for message in pair]
+    if pending_user is not None:
+        history.append(pending_user)
+
+
+def build_contents(history: list) -> list:
+    """Преобразует проверенную историю в формат Gemini (роли: user / model)."""
+    trim_history(history)
+    return [
+        types.Content(role=item["role"], parts=[types.Part.from_text(text=item["text"])])
+        for item in history
+    ]
+
+
+def describe_api_error(exc: errors.APIError) -> str:
+    """Подбирает понятное сообщение для пользователя по ошибке Gemini API."""
+    code = getattr(exc, "code", None)
+    status = str(getattr(exc, "status", "") or "").upper()
+    message = str(getattr(exc, "message", "") or exc).lower()
+
+    if code == 429 or status == "RESOURCE_EXHAUSTED":
+        return MSG_QUOTA
+    if "location is not supported" in message or "not available in your country" in message:
+        return MSG_REGION
+    if code in (401, 403) or "api key" in message:
+        return MSG_KEY
+    if code == 404 or status == "NOT_FOUND":
+        return MSG_MODEL
+    if isinstance(code, int) and code >= 500:
+        return MSG_SERVER
+    return MSG_GENERIC
+
+
+async def ask_gemini(history: list) -> str:
+    response = await gemini_client.aio.models.generate_content(
+        model=GEMINI_MODEL,
+        contents=build_contents(history),
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            max_output_tokens=MAX_OUTPUT_TOKENS,
+        ),
     )
-    return (response.choices[0].message.content or "").strip()
+
+    text = (response.text or "").strip()
+    if text:
+        return text
+
+    # Пустой ответ: выясняем причину, чтобы объяснить пользователю
+    feedback = getattr(response, "prompt_feedback", None)
+    if feedback and getattr(feedback, "block_reason", None):
+        logger.warning("Запрос заблокирован: %s", feedback.block_reason)
+        return "Gemini не смог ответить на этот запрос из-за ограничений безопасности. Попробуй переформулировать."
+
+    candidates = getattr(response, "candidates", None) or []
+    reason = str(getattr(candidates[0], "finish_reason", "")) if candidates else ""
+    logger.warning("Пустой ответ Gemini, finish_reason=%s", reason)
+    if "MAX_TOKENS" in reason:
+        return "Ответ получился слишком длинным для лимита. Попробуй задать вопрос короче или конкретнее."
+    return "Не получилось сформировать ответ, попробуй переформулировать."
 
 
 # --- Обработчики -----------------------------------------------------------
@@ -95,33 +195,29 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
 
     text = message.text[:MAX_INPUT_CHARS]
     history = context.chat_data.setdefault("history", [])
-    history.append({"role": "user", "content": text})
-    del history[:-MAX_HISTORY]  # храним только последние N сообщений
+    trim_history(history)
+    history.append({"role": "user", "text": text})
+    trim_history(history)
 
     await context.bot.send_chat_action(message.chat_id, ChatAction.TYPING)
 
     try:
-        answer = await ask_openai(history)
-        if not answer:
-            answer = "Не получилось сформировать ответ, попробуй переформулировать."
-    except RateLimitError:
-        logger.warning("OpenAI: лимит запросов или закончился баланс")
-        history.pop()
-        await message.reply_text("Сервис ИИ сейчас недоступен (лимит). Попробуй позже.")
+        answer = await ask_gemini(history)
+    except errors.APIError as exc:
+        logger.warning(
+            "Ошибка Gemini API: code=%s status=%s", getattr(exc, "code", None), getattr(exc, "status", None)
+        )
+        history.pop()  # не оставляем вопрос без ответа в истории
+        await message.reply_text(describe_api_error(exc))
         return
-    except (APIConnectionError, APITimeoutError):
-        logger.warning("OpenAI: проблемы с соединением")
+    except Exception:
+        logger.exception("Непредвиденная ошибка при обращении к Gemini")
         history.pop()
-        await message.reply_text("Не удалось связаться с ИИ. Попробуй ещё раз.")
-        return
-    except OpenAIError:
-        logger.exception("Ошибка OpenAI API")
-        history.pop()
-        await message.reply_text("Ошибка при обращении к ИИ. Попробуй позже.")
+        await message.reply_text("Не удалось связаться с Gemini. Попробуй ещё раз.")
         return
 
-    history.append({"role": "assistant", "content": answer})
-    del history[:-MAX_HISTORY]
+    history.append({"role": "model", "text": answer})
+    trim_history(history)
 
     for part in split_text(answer):
         await message.reply_text(part)
@@ -147,7 +243,7 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_error_handler(error_handler)
 
-    logger.info("Бот запущен (long polling), модель: %s", OPENAI_MODEL)
+    logger.info("Бот запущен (long polling), модель: %s", GEMINI_MODEL)
     app.run_polling(
         allowed_updates=Update.ALL_TYPES,
         drop_pending_updates=True,
